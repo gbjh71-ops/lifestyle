@@ -1,0 +1,235 @@
+Option Explicit
+
+' ===== SAP 메뉴 전체 목록 뽑기 (읽기만 함, SAP 에 아무것도 입력·저장·실행하지 않음) =====
+' SAP메뉴목록 : SAP 첫 화면(SAP Easy Access)의 메뉴 트리를 펼쳐서
+'               메뉴 이름과 트랜잭션 코드를 "SAP메뉴" 시트에 적음
+'               (폴더를 펼치기만 하고, 메뉴를 실행하지는 않음)
+'
+' 실행 전 준비
+'  1) SAP 에 로그인하고 SAP 창은 하나만 띄운 채 첫 화면(SAP Easy Access)에 둘 것
+'  2) SAP 메뉴 [추가정보(Extras)] > [설정(Settings)] > "기술명 표시(Display technical names)" 체크
+'     -> 이걸 켜야 메뉴 이름 앞에 트랜잭션 코드가 같이 나옴
+'  3) 전체 메뉴는 수천~수만 줄이라 오래 걸림.
+'     필요한 폴더(예: 물류 > 자재관리 > 구매)를 한 번 클릭해서 선택해 두고 실행하면
+'     "선택한 폴더만 뽑을까요?" 에서 [예] 를 눌러 그 아래만 뽑을 수 있음.
+'  4) 이 코드는 SapCheck 와 다른 모듈에 붙여 넣으세요 (같은 모듈이면 이름 충돌 없음, 다른 모듈 권장).
+
+Private Const MAX_ROWS As Long = 30000   ' 이 줄 수를 넘으면 멈춤
+Private Const MAX_DEPTH As Long = 12     ' 이 깊이보다 깊은 폴더는 펼치지 않음
+
+Private mTree As Object
+Private mWs As Worksheet
+Private mRow As Long
+Private mStop As Boolean
+Private mTcodeCnt As Long
+Private mZCnt As Long
+
+Private Function GetSessM(ByRef msg As String) As Object
+    Dim sapGui As Object, app As Object, conn As Object
+    On Error Resume Next
+    Set sapGui = GetObject("SAPGUI")
+    If sapGui Is Nothing Then
+        msg = "SAP 프로그램을 찾지 못했습니다. SAP 에 로그인한 뒤 다시 실행하세요."
+        Exit Function
+    End If
+    Set app = sapGui.GetScriptingEngine
+    If app Is Nothing Then
+        msg = "SAP 스크립팅을 쓸 수 없습니다. (PC 쪽 설정이 꺼져 있거나 회사에서 막아 둔 상태)"
+        Exit Function
+    End If
+    If app.Children.Count = 0 Then
+        msg = "열려 있는 SAP 연결이 없습니다. SAP 에 로그인한 뒤 다시 실행하세요."
+        Exit Function
+    End If
+    Set conn = app.Children(0)
+    Err.Clear
+    Set GetSessM = conn.Children(0)
+    If Err.Number <> 0 Or GetSessM Is Nothing Then
+        Set GetSessM = Nothing
+        msg = "SAP 에는 연결됐지만 화면을 읽을 수 없습니다. (서버 쪽 스크립팅 차단)" & vbCrLf & _
+              "(오류: " & Err.Description & ")"
+    End If
+End Function
+
+Public Sub SAP메뉴목록()
+    Dim sess As Object, msg As String, rootKey As String, k As Variant, tops As Collection
+
+    Set sess = GetSessM(msg)
+    If sess Is Nothing Then MsgBox msg, vbExclamation: Exit Sub
+
+    Set mTree = FindTree(sess)
+    If mTree Is Nothing Then
+        MsgBox "메뉴 트리를 찾지 못했습니다." & vbCrLf & _
+               "SAP 첫 화면(SAP Easy Access)으로 돌아간 뒤 다시 실행하세요.", vbExclamation
+        Exit Sub
+    End If
+
+    ' 결과 시트 준비
+    On Error Resume Next
+    Set mWs = ThisWorkbook.Worksheets("SAP메뉴")
+    On Error GoTo 0
+    If mWs Is Nothing Then
+        Set mWs = ThisWorkbook.Worksheets.Add(After:=ThisWorkbook.Worksheets(ThisWorkbook.Worksheets.Count))
+        mWs.Name = "SAP메뉴"
+    End If
+    mWs.Cells.Clear
+    mWs.Columns("A:F").NumberFormat = "@"
+    mWs.Range("A1:F1").Value = Array("단계", "상위 경로", "메뉴명", "트랜잭션", "구분", "비고")
+    mWs.Range("A1:F1").Font.Bold = True
+
+    mRow = 1: mStop = False: mTcodeCnt = 0: mZCnt = 0
+
+    ' 선택된 폴더가 있으면 그 아래만 뽑을지 물어봄
+    rootKey = ""
+    On Error Resume Next
+    rootKey = mTree.SelectedNode
+    On Error GoTo 0
+    If Len(Trim$(rootKey)) > 0 Then
+        If MsgBox("선택한 폴더 [" & NodeText(rootKey) & "] 아래만 뽑을까요?" & vbCrLf & _
+                  "(아니요 = 전체 메뉴, 시간이 오래 걸릴 수 있음)", vbYesNo + vbQuestion) <> vbYes Then
+            rootKey = ""
+        End If
+    Else
+        rootKey = ""
+    End If
+
+    Application.ScreenUpdating = False
+    If Len(rootKey) > 0 Then
+        Walk rootKey, 0, ""
+    Else
+        Set tops = TopKeys()
+        For Each k In tops
+            Walk CStr(k), 0, ""
+            If mStop Then Exit For
+        Next k
+    End If
+    Application.ScreenUpdating = True
+    Application.StatusBar = False
+
+    mWs.Columns("A:F").AutoFit
+    If mWs.Columns("B").ColumnWidth > 60 Then mWs.Columns("B").ColumnWidth = 60
+    If mWs.Columns("C").ColumnWidth > 60 Then mWs.Columns("C").ColumnWidth = 60
+    mWs.Range("A1:F1").AutoFilter
+    mWs.Activate
+
+    MsgBox (mRow - 1) & "줄을 'SAP메뉴' 시트에 적었습니다." & vbCrLf & _
+           "트랜잭션 코드: " & mTcodeCnt & "개 (회사 자체 화면 Z/Y: " & mZCnt & "개)" & _
+           IIf(mStop, vbCrLf & "※ 줄 수 한도(" & MAX_ROWS & ")에 걸려 중간에 멈췄습니다. 폴더를 골라서 나눠 뽑으세요.", "") & _
+           IIf(mTcodeCnt = 0, vbCrLf & "※ 트랜잭션 코드가 하나도 없습니다. '기술명 표시' 설정을 켰는지 확인하세요.", ""), _
+           vbInformation
+End Sub
+
+' 메뉴 트리 찾기: 보통 위치를 먼저 보고, 없으면 화면 안에서 트리를 찾아 봄
+Private Function FindTree(ByVal sess As Object) As Object
+    Dim o As Object
+    On Error Resume Next
+    Set o = sess.findById("wnd[0]/usr/cntlIMAGE_CONTAINER/shellcont/shell/shellcont[0]/shell")
+    If o Is Nothing Then Set o = SearchTree(sess.findById("wnd[0]/usr"), 0)
+    Set FindTree = o
+End Function
+
+Private Function SearchTree(ByVal o As Object, ByVal depth As Long) As Object
+    Dim i As Long, n As Long, t As String, st As String, isCont As Boolean, f As Object
+    If o Is Nothing Then Exit Function
+    If depth > 10 Then Exit Function
+    On Error Resume Next
+    t = "": t = o.Type
+    If t = "GuiShell" Then
+        st = "": st = o.SubType
+        If st = "Tree" Then Set SearchTree = o: Exit Function
+    End If
+    isCont = False: isCont = o.ContainerType
+    If Not isCont Then Exit Function
+    n = 0: n = o.Children.Count
+    For i = 0 To n - 1
+        Set f = Nothing
+        Set f = SearchTree(o.Children(i), depth + 1)
+        If Not f Is Nothing Then Set SearchTree = f: Exit Function
+    Next i
+End Function
+
+' 맨 위 폴더들(사용자 메뉴, SAP 메뉴, 즐겨찾기 등)
+Private Function TopKeys() As Collection
+    Dim c As New Collection, allKeys As Object, k As Variant, p As String
+    On Error Resume Next
+    Set allKeys = mTree.GetAllNodeKeys
+    If Not allKeys Is Nothing Then
+        For Each k In allKeys
+            p = "": p = mTree.GetParent(CStr(k))
+            If Len(Trim$(p)) = 0 Then c.Add CStr(k)
+        Next k
+    End If
+    Set TopKeys = c
+End Function
+
+Private Function NodeText(ByVal key As String) As String
+    On Error Resume Next
+    NodeText = mTree.GetNodeTextByKey(key)
+End Function
+
+' "ME51N - 구매요청 생성" -> tc = "ME51N", nm = "구매요청 생성"
+Private Sub SplitTcode(ByVal txt As String, ByRef tc As String, ByRef nm As String)
+    Dim p As Long, head As String
+    tc = "": nm = Trim$(txt)
+    p = InStr(txt, " - ")
+    If p > 1 Then
+        head = Trim$(Left$(txt, p - 1))
+        If Len(head) <= 20 And InStr(head, " ") = 0 And head = UCase$(head) Then
+            tc = head
+            nm = Trim$(Mid$(txt, p + 3))
+        End If
+    End If
+End Sub
+
+Private Sub Walk(ByVal key As String, ByVal depth As Long, ByVal parentPath As String)
+    Dim txt As String, tc As String, nm As String, isF As Boolean
+    Dim subs As Object, k As Variant, myPath As String, u As String
+
+    If mStop Then Exit Sub
+    If mRow >= MAX_ROWS Then mStop = True: Exit Sub
+
+    txt = NodeText(key)
+    SplitTcode txt, tc, nm
+
+    isF = False
+    On Error Resume Next
+    isF = mTree.IsFolder(key)
+    On Error GoTo 0
+    If Len(tc) > 0 Then isF = False      ' 트랜잭션 코드가 있으면 실행 메뉴
+
+    mRow = mRow + 1
+    mWs.Cells(mRow, 1).Value = CStr(depth)
+    mWs.Cells(mRow, 2).Value = parentPath
+    mWs.Cells(mRow, 3).Value = String$(depth * 2, " ") & nm
+    mWs.Cells(mRow, 4).Value = tc
+    mWs.Cells(mRow, 5).Value = IIf(isF, "폴더", "실행")
+    If Len(tc) > 0 Then
+        mTcodeCnt = mTcodeCnt + 1
+        u = UCase$(Left$(tc, 1))
+        If u = "Z" Or u = "Y" Then
+            mWs.Cells(mRow, 6).Value = "회사 자체 화면"
+            mZCnt = mZCnt + 1
+        End If
+    End If
+
+    If mRow Mod 200 = 0 Then
+        Application.StatusBar = "SAP 메뉴 읽는 중... " & mRow & "줄"
+        DoEvents
+    End If
+
+    ' 폴더면 펼쳐서 아래 메뉴를 읽음 (펼치기만 하고 실행하지 않음)
+    If (isF Or Len(tc) = 0) And depth < MAX_DEPTH Then
+        If Len(parentPath) = 0 Then myPath = nm Else myPath = parentPath & " > " & nm
+        Set subs = Nothing
+        On Error Resume Next
+        mTree.ExpandNode key
+        Set subs = mTree.GetSubNodesCol(key)
+        On Error GoTo 0
+        If Not subs Is Nothing Then
+            For Each k In subs
+                Walk CStr(k), depth + 1, myPath
+                If mStop Then Exit For
+            Next k
+        End If
+    End If
+End Sub
